@@ -391,6 +391,196 @@ be/
 
 ---
 
+## 🏗 Architecture & Production Readiness
+
+This section captures how the API and all supporting components interact, followed by
+ten concrete optimisations to make the service production-ready.
+
+### System Architecture
+
+#### Component interaction (high level)
+
+```mermaid
+flowchart TB
+    subgraph Clients
+        Shopper[Shopper / API Client]
+        AdminClient[Admin Operator]
+        Dev[Developer / Swagger User]
+        Probe[Orchestrator / Load Balancer]
+    end
+
+    subgraph "NestJS API (Fastify Adapter)"
+        direction TB
+        DocsAuth[Swagger Basic Auth Hook]
+        Swagger[Swagger UI /docs]
+        Helmet[helmet + CORS + Body Limit]
+        ReqId[Request-ID Hook]
+
+        subgraph "Cross-cutting"
+            Pipe[ValidationPipe<br/>whitelist + transform]
+            Filter[AllExceptionsFilter<br/>error envelope]
+            Guard[AdminApiKeyGuard<br/>constant-time compare]
+        end
+
+        subgraph "Feature Modules"
+            Products[ProductsController/Service]
+            Carts[CartsController/Service]
+            Checkout[CheckoutController/Service]
+            Orders[OrdersController/Service]
+            Admin[AdminController/Service<br/>coupons + reports]
+            Idem[IdempotencyService]
+            Health[HealthController]
+        end
+
+        subgraph "Shared Utilities"
+            Money[money.ts<br/>integer cents math]
+            Hash[request-hash.ts]
+            Timing[timing-safe.ts]
+            Transform[bigint transformer]
+        end
+
+        RedisSvc[RedisService<br/>lock acquire + Lua release]
+        Config[ConfigModule + Joi<br/>fail-fast env]
+    end
+
+    subgraph "Data & Coordination"
+        PG[(PostgreSQL 16)]
+        Redis[(Redis 7)]
+        subgraph PGTables["PostgreSQL Tables"]
+            TProd[products]
+            TCart[carts]
+            TItem[cart_items]
+            TOrder[orders]
+            TOItem[order_items]
+            TCoupon[coupons]
+            TIdem[idempotency_records]
+        end
+    end
+
+    Shopper -->|REST /api/v1| Helmet
+    AdminClient -->|X-Admin-Key| Helmet
+    Dev -->|HTTP Basic| DocsAuth
+    Probe -->|GET /health| Health
+    DocsAuth --> Swagger
+
+    Helmet --> ReqId --> Pipe
+    Pipe --> Products
+    Pipe --> Carts
+    Pipe --> Checkout
+    Pipe --> Orders
+    Pipe --> Guard --> Admin
+    Pipe --> Health
+
+    Products --> Transform --> PG
+    Carts --> Transform --> PG
+    Orders --> Transform --> PG
+    Admin --> PG
+    Admin --> Timing
+    Checkout --> Money
+    Checkout --> Hash
+    Checkout --> Idem
+    Checkout --> RedisSvc
+    Checkout --> Transform
+    Checkout -->|single TX| PG
+    Idem --> PG
+    RedisSvc --> Redis
+    Health -->|SELECT 1| PG
+    Health -->|PING| Redis
+    Filter -.->|wraps errors| Shopper
+
+    PG --- TProd
+    PG --- TCart
+    PG --- TItem
+    PG --- TOrder
+    PG --- TOItem
+    PG --- TCoupon
+    PG --- TIdem
+    Config -.->|env| Checkout
+    Config -.->|env| RedisSvc
+```
+
+#### Checkout sequence (authoritative path)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant API as CheckoutController
+    participant CS as CheckoutService
+    participant ID as IdempotencyService
+    participant R as RedisService
+    participant DB as PostgreSQL
+
+    C->>API: POST /checkout (Idempotency-Key)
+    API->>CS: checkout(dto, key)
+    CS->>CS: hashRequest(payload)
+    CS->>ID: findReplay(key, hash)
+    ID->>DB: SELECT idempotency_records
+    ID-->>CS: replay | conflict | null
+    alt replay (same hash)
+        CS-->>C: 200 + Idempotent-Replayed: true
+    else key reused (diff hash)
+        CS-->>C: 409 IDEMPOTENCY_KEY_REUSED
+    else fresh processing
+        CS-->>C: 409 IDEMPOTENCY_IN_PROGRESS
+    end
+
+    CS->>R: SET lock:idem:{key} NX PX
+    R-->>CS: acquired | timeout(409)
+    CS->>R: SET lock:checkout:cart:{cartId} NX PX
+    R-->>CS: acquired | timeout(409)
+
+    CS->>DB: BEGIN
+    CS->>ID: begin(TX, key, hash) [row lock]
+    CS->>DB: SELECT cart FOR UPDATE
+    CS->>DB: SELECT cart_items
+    CS->>DB: SELECT products FOR UPDATE (sorted id)
+    CS->>DB: validate price drift / inventory
+    alt price changed & !accept
+        CS-->>C: 409 PRICE_CHANGED (rollback)
+    else insufficient inventory
+        CS-->>C: 409 INSUFFICIENT_INVENTORY (rollback)
+    else coupon supplied
+        CS->>DB: SELECT coupon FOR UPDATE
+        alt unavailable / expired
+            CS-->>C: 409 COUPON_* (rollback)
+        end
+    end
+    CS->>DB: UPDATE inventory ... WHERE inventory >= qty
+    CS->>DB: INSERT orders + order_items
+    CS->>DB: UPDATE carts SET CHECKED_OUT
+    CS->>DB: UPDATE coupons SET REDEEMED
+    CS->>ID: complete(TX, status, body)
+    CS->>DB: COMMIT
+    CS->>R: release locks (Lua compare-and-delete)
+    CS-->>C: 201 order snapshot
+```
+
+#### Component inventory
+
+| Layer | Component | Responsibility |
+|---|---|---|
+| Edge | Fastify adapter | HTTP transport, body limit, hooks |
+| Edge | helmet / cors | Security headers, deny-by-default CORS |
+| Edge | Swagger Basic Auth | Protect `/docs`, `/docs-json`, `/docs-yaml` |
+| Cross-cutting | Request-ID hook | Accept/generate `X-Request-Id`, echo in logs |
+| Cross-cutting | ValidationPipe | Whitelist, forbid unknown, transform DTOs |
+| Cross-cutting | AllExceptionsFilter | Stable error envelope, no leaks |
+| Cross-cutting | AdminApiKeyGuard | Constant-time `X-Admin-Key` check |
+| Domain | Products | Catalog listing |
+| Domain | Carts | Cart lifecycle + price snapshots |
+| Domain | Checkout | Transactional, idempotent, non-overselling |
+| Domain | Orders | Order snapshot retrieval |
+| Domain | Admin | Coupon generation + read-only report |
+| Domain | Idempotency | Key lifecycle, replay, reuse detection |
+| Domain | Health | DB + Redis probe, 503 when down |
+| Infrastructure | RedisService | NX/PX locks, Lua safe release |
+| Infrastructure | Config + Joi | Fail-fast environment validation |
+| Data | PostgreSQL | Source of truth: 7 tables + constraints |
+| Data | Redis | Lock coordination only (never authority) |
+
+---
+
 ## 📜 License
 
 This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) file for details.
